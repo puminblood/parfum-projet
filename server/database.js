@@ -1,84 +1,119 @@
-import { randomBytes } from 'node:crypto';
-import { access, mkdir, readFile, writeFile } from 'node:fs/promises';
+import { access, mkdir, readFile } from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import EmbeddedPostgres from 'embedded-postgres';
-import pg from 'pg';
+import Database from 'better-sqlite3-multiple-ciphers';
 
-const { Pool } = pg;
-const port = 54329;
-
-function defaultDataDirectory() {
+function dataDirectory() {
   if (process.env.PARFUM_DATA_DIR) return path.resolve(process.env.PARFUM_DATA_DIR);
-  if (process.platform === 'win32') return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'ParfumProjets');
-  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', 'ParfumProjets');
-  return path.join(os.homedir(), '.local', 'share', 'ParfumProjets');
+  if (process.platform === 'win32') return path.join(process.env.LOCALAPPDATA || path.join(os.homedir(), 'AppData', 'Local'), 'ParfumProjets', 'data');
+  if (process.platform === 'darwin') return path.join(os.homedir(), 'Library', 'Application Support', 'ParfumProjets', 'data');
+  return path.join(os.homedir(), '.local', 'share', 'ParfumProjets', 'data');
 }
 
-async function getPassword(dataDirectory) {
-  const settingsFile = path.join(dataDirectory, 'database-settings.json');
-  let raw;
+const databaseFile = path.join(dataDirectory(), 'parfum.sqlite');
+
+export async function databaseExists() {
   try {
-    raw = await readFile(settingsFile, 'utf8');
+    await access(databaseFile);
+    return true;
   } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
+    if (error.code === 'ENOENT') return false;
+    throw error;
   }
-  if (raw) {
-    const saved = JSON.parse(raw);
-    if (typeof saved.password === 'string' && saved.password.length >= 32) return saved.password;
-    throw new Error('Les paramètres de la base locale sont incomplets. Les données existantes ont été conservées.');
-  }
-  const password = randomBytes(32).toString('hex');
-  await writeFile(settingsFile, JSON.stringify({ password }), { encoding: 'utf8', mode: 0o600 });
-  return password;
 }
 
-export async function startLocalDatabase() {
-  const dataDirectory = defaultDataDirectory();
-  await mkdir(dataDirectory, { recursive: true });
-  const password = await getPassword(dataDirectory);
-  const databaseDirectory = path.join(dataDirectory, 'postgres-data');
-  const database = new EmbeddedPostgres({
-    databaseDir: databaseDirectory,
-    user: 'postgres',
-    password,
-    port,
-    persistent: true,
-    authMethod: 'scram-sha-256',
-    autoRehydrateSymlinks: true,
-    postgresFlags: ['-c', 'listen_addresses=127.0.0.1']
-  });
+function quotePragmaString(value) {
+  return `'${value.replaceAll("'", "''")}'`;
+}
 
-  try {
-    await access(path.join(databaseDirectory, 'PG_VERSION'));
-  } catch {
-    await database.initialise();
-  }
-  await database.start();
-  try {
-    const admin = database.getPgClient();
-    await admin.connect();
-    try {
-      const result = await admin.query('SELECT 1 FROM pg_database WHERE datname = $1', ['parfum_projets']);
-      if (!result.rowCount) await database.createDatabase('parfum_projets');
-    } finally {
-      await admin.end();
+function sqliteSql(sql) {
+  return sql
+    .replace(/\bnow\(\)/gi, 'CURRENT_TIMESTAMP')
+    .replace(/::(?:int|json)\b/gi, '')
+    .replace(/\s+FOR UPDATE\b/gi, '')
+    .replace(/CURRENT_DATE\s*\+\s*7\b/gi, "date('now', '+7 day')");
+}
+
+function makeQuery(database) {
+  return async (sql, values = []) => {
+    const parameterIndexes = [];
+    const positionalSql = sql.replace(/\$(\d+)/g, (_, index) => {
+      parameterIndexes.push(Number(index) - 1);
+      return '?';
+    });
+    const statement = database.prepare(sqliteSql(positionalSql));
+    const normalizedValues = values.map(value => typeof value === 'boolean' ? Number(value) : value);
+    // PostgreSQL placeholders can be repeated or appear out of order. SQLite's
+    // bare `?` placeholders are positional, so duplicate values by SQL order.
+    const parameters = parameterIndexes.length
+      ? parameterIndexes.map(index => normalizedValues[index])
+      : normalizedValues;
+    if (statement.reader) {
+      const rows = statement.all(...parameters).map(row => {
+        for (const key of ['participants', 'references', 'dashboard_note', 'top_notes', 'heart_notes', 'base_notes', 'accords']) {
+          if (typeof row[key] === 'string') {
+            try { row[key] = JSON.parse(row[key]); } catch { }
+          }
+        }
+        return row;
+      });
+      return { rows, rowCount: rows.length };
     }
-  } catch (error) {
-    await database.stop().catch(() => {});
-    throw error;
+    const result = statement.run(...parameters);
+    return { rows: [], rowCount: result.changes, lastInsertRowid: result.lastInsertRowid };
+  };
+}
+
+function makePool(database, password) {
+  const query = makeQuery(database);
+  return {
+    query,
+    async connect() {
+      const clientDatabase = new Database(databaseFile, { timeout: 5000 });
+      clientDatabase.pragma("cipher = 'chacha20'");
+      clientDatabase.pragma(`key = ${quotePragmaString(password)}`);
+      clientDatabase.pragma('foreign_keys = ON');
+      clientDatabase.pragma('secure_delete = ON');
+      clientDatabase.pragma('encrypt_temp_db = 1');
+      return { query: makeQuery(clientDatabase), release() { clientDatabase.close(); } };
+    },
+    async end() { database.close(); }
+  };
+}
+
+export async function openLocalDatabase(password) {
+  if (typeof password !== 'string' || password.length < 12 || password.length > 256 || password.includes('\0')) {
+    throw new Error('Choisissez un mot de passe de 12 à 256 caractères.');
   }
 
-  const connectionString = `postgresql://postgres:${password}@127.0.0.1:${port}/parfum_projets`;
-  const pool = new Pool({ connectionString, max: 5, connectionTimeoutMillis: 5000 });
-  const schemaPath = fileURLToPath(new URL('../db/schema.sql', import.meta.url));
+  const directory = dataDirectory();
+  await mkdir(directory, { recursive: true });
+  const existed = await databaseExists();
+  const database = new Database(databaseFile, { timeout: 5000 });
+
   try {
-    await pool.query(await readFile(schemaPath, 'utf8'));
+    database.pragma("cipher = 'chacha20'");
+    database.pragma(`key = ${quotePragmaString(password)}`);
+    database.pragma('temp_store = MEMORY');
+    database.pragma('encrypt_temp_db = 1');
+    database.pragma('journal_mode = WAL');
+    database.pragma('foreign_keys = ON');
+    database.pragma('secure_delete = ON');
+
+    if (existed) database.prepare('SELECT count(*) FROM sqlite_master').get();
+    const schemaPath = fileURLToPath(new URL('../db/schema.sql', import.meta.url));
+    database.exec(await readFile(schemaPath, 'utf8'));
+    return makePool(database, password);
   } catch (error) {
-    await pool.end();
-    await database.stop().catch(() => {});
+    database.close();
+    if (!existed) {
+      const { rm } = await import('node:fs/promises');
+      await rm(databaseFile, { force: true }).catch(() => {});
+      await rm(`${databaseFile}-wal`, { force: true }).catch(() => {});
+      await rm(`${databaseFile}-shm`, { force: true }).catch(() => {});
+    }
+    if (existed) throw new Error('Mot de passe incorrect ou base locale illisible.');
     throw error;
   }
-  return { pool, stop: () => database.stop() };
 }

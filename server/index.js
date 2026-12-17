@@ -1,13 +1,31 @@
 import http from 'node:http';
+import { randomBytes } from 'node:crypto';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawn } from 'node:child_process';
-import { startLocalDatabase } from './database.js';
+import { databaseExists, openLocalDatabase } from './database.js';
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '../web');
 let pool;
-let localDatabase;
 const port = Number(process.env.PORT || 4173);
+const localOrigin = `http://127.0.0.1:${port}`;
+const maxRequestBytes = 1024 * 1024;
+const sessionLifetimeMs = 12 * 60 * 60 * 1000;
+const activeSessions = new Map();
+let unlockAttempts = [];
+
+function activeSessionFromRequest(req) {
+  const sessionCookie = String(req.headers.cookie || '').split(';').map(part => part.trim()).find(part => part.startsWith('parfum_session='));
+  const sessionId = sessionCookie?.slice('parfum_session='.length);
+  if (!sessionId) return null;
+  const expiresAt = activeSessions.get(sessionId);
+  if (!expiresAt) return null;
+  if (expiresAt <= Date.now()) {
+    activeSessions.delete(sessionId);
+    return null;
+  }
+  return sessionId;
+}
 
 const stages = new Set(['selection', 'lab_availability', 'sample_weighing', 'reweigh', 'sample_evaluation', 'commercial_review', 'client_sample']);
 const participantRoles = new Set(['commercial', 'assistant_commercial', 'parfumeur', 'a_classer']);
@@ -24,29 +42,119 @@ const decisions = new Set(['pending', 'won', 'lost']);
 
 const projectSelect = `
   SELECT p.*,
-    COALESCE((SELECT json_agg(json_build_object('id', x.id, 'name', x.name, 'organization', x.organization, 'role', x.role) ORDER BY x.role, x.name)
-      FROM project_participants pp JOIN participants x ON x.id = pp.participant_id WHERE pp.project_id = p.id), '[]'::json) AS participants,
-    COALESCE((SELECT json_agg(json_build_object('id', r.id, 'label', r.label, 'details', r.details) ORDER BY r.label)
-      FROM project_references pr JOIN product_references r ON r.id = pr.reference_id WHERE pr.project_id = p.id), '[]'::json) AS "references",
-    (SELECT count(*)::int FROM project_notes n WHERE n.project_id = p.id) AS note_count,
-    (SELECT json_build_object('id', n.id, 'body', n.body, 'created_at', n.created_at)
+    COALESCE((SELECT json_group_array(json_object('id', x.id, 'name', x.name, 'organization', x.organization, 'role', x.role) ORDER BY x.role, x.name)
+      FROM project_participants pp JOIN participants x ON x.id = pp.participant_id WHERE pp.project_id = p.id), '[]') AS participants,
+    COALESCE((SELECT json_group_array(json_object('id', r.id, 'label', r.label, 'details', r.details) ORDER BY r.label)
+      FROM project_references pr JOIN product_references r ON r.id = pr.reference_id WHERE pr.project_id = p.id), '[]') AS "references",
+    (SELECT count(*) FROM project_notes n WHERE n.project_id = p.id) AS note_count,
+    (SELECT json_object('id', n.id, 'body', n.body, 'created_at', n.created_at)
       FROM project_notes n WHERE n.project_id = p.id AND n.show_on_dashboard
       ORDER BY n.created_at DESC LIMIT 1) AS dashboard_note
   FROM projects p`;
 
 function send(res, status, value, type = 'application/json; charset=utf-8') {
-  res.writeHead(status, { 'Content-Type': type, 'Cache-Control': 'no-store' });
+  res.writeHead(status, {
+    'Content-Type': type,
+    'Cache-Control': 'no-store',
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+  });
   res.end(type.startsWith('application/json') ? JSON.stringify(value) : value);
 }
 
 async function bodyOf(req) {
   let raw = '';
-  for await (const chunk of req) raw += chunk;
+  let bytes = 0;
+  for await (const chunk of req) {
+    bytes += chunk.length;
+    if (bytes > maxRequestBytes) {
+      const error = new Error('Requête trop volumineuse.');
+      error.statusCode = 413;
+      throw error;
+    }
+    raw += chunk;
+  }
   return raw ? JSON.parse(raw) : {};
 }
 
 function cleanString(value, max = 5000) {
   return typeof value === 'string' ? value.trim().slice(0, max) : '';
+}
+
+function cleanList(value, maxItems = 40) {
+  if (!Array.isArray(value)) return [];
+  const unique = new Map();
+  for (const item of value) {
+    const text = cleanString(item, 120);
+    if (text) unique.set(text.toLocaleLowerCase('fr-FR'), text);
+    if (unique.size >= maxItems) break;
+  }
+  return [...unique.values()];
+}
+
+function calendarEventData(data) {
+  const title = cleanString(data.title, 160);
+  const date = cleanString(data.date, 10);
+  const allDay = Boolean(data.all_day);
+  const startTime = allDay ? '00:00' : cleanString(data.start_time, 5);
+  const endTime = allDay ? '23:59' : cleanString(data.end_time, 5);
+  const startsAt = `${date}T${startTime}`;
+  const endsAt = `${date}T${endTime}`;
+  if (!title) return { error: 'Le titre du rendez-vous est obligatoire.' };
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !/^\d{2}:\d{2}$/.test(startTime) || !/^\d{2}:\d{2}$/.test(endTime) || !Number.isFinite(Date.parse(startsAt)) || !Number.isFinite(Date.parse(endsAt)) || endsAt <= startsAt) {
+    return { error: 'Vérifiez la date et les heures du rendez-vous.' };
+  }
+  return { title, startsAt, endsAt, allDay, location: cleanString(data.location, 240), details: cleanString(data.details, 5000) };
+}
+
+async function writeCalendarEvent(req, res, id = null) {
+  const data = calendarEventData(await bodyOf(req));
+  if (data.error) return send(res, 400, { error: data.error });
+  if (id) {
+    const result = await pool.query(
+      'UPDATE calendar_events SET title=$1, starts_at=$2, ends_at=$3, all_day=$4, location=$5, details=$6, updated_at=now() WHERE id=$7 RETURNING id',
+      [data.title, data.startsAt, data.endsAt, data.allDay, data.location, data.details, id]);
+    if (!result.rowCount) return send(res, 404, { error: 'Rendez-vous introuvable.' });
+    const saved = await pool.query('SELECT * FROM calendar_events WHERE id=$1', [id]);
+    return send(res, 200, saved.rows[0]);
+  }
+  const result = await pool.query(
+    'INSERT INTO calendar_events(title, starts_at, ends_at, all_day, location, details) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
+    [data.title, data.startsAt, data.endsAt, data.allDay, data.location, data.details]);
+  const saved = await pool.query('SELECT * FROM calendar_events WHERE id=$1', [result.rows[0].id]);
+  return send(res, 201, saved.rows[0]);
+}
+
+function perfumeData(data) {
+  const name = cleanString(data.name, 240);
+  if (!name) return { error: 'Le nom du parfum est obligatoire.' };
+  return {
+    name,
+    brand: cleanString(data.brand, 240),
+    topNotes: JSON.stringify(cleanList(data.top_notes)),
+    heartNotes: JSON.stringify(cleanList(data.heart_notes)),
+    baseNotes: JSON.stringify(cleanList(data.base_notes)),
+    accords: JSON.stringify(cleanList(data.accords))
+  };
+}
+
+async function writePerfume(req, res, id = null) {
+  const data = perfumeData(await bodyOf(req));
+  if (data.error) return send(res, 400, { error: data.error });
+  if (id) {
+    const result = await pool.query(
+      'UPDATE perfumes SET name=$1, brand=$2, top_notes=$3, heart_notes=$4, base_notes=$5, accords=$6, updated_at=now() WHERE id=$7 RETURNING id',
+      [data.name, data.brand, data.topNotes, data.heartNotes, data.baseNotes, data.accords, id]);
+    if (!result.rowCount) return send(res, 404, { error: 'Parfum introuvable.' });
+    const saved = await pool.query('SELECT * FROM perfumes WHERE id=$1', [id]);
+    return send(res, 200, saved.rows[0]);
+  }
+  const result = await pool.query(
+    'INSERT INTO perfumes(name, brand, top_notes, heart_notes, base_notes, accords) VALUES ($1,$2,$3,$4,$5,$6) RETURNING id',
+    [data.name, data.brand, data.topNotes, data.heartNotes, data.baseNotes, data.accords]);
+  const saved = await pool.query('SELECT * FROM perfumes WHERE id=$1', [result.rows[0].id]);
+  return send(res, 201, saved.rows[0]);
 }
 
 async function resolveIds(client, table, values) {
@@ -138,10 +246,46 @@ async function writeProject(req, res, id = null) {
 }
 
 async function route(req, res) {
+  if (req.headers.host !== `127.0.0.1:${port}`) return send(res, 403, { error: 'Hôte local non autorisé.' });
+  if (req.headers.origin && req.headers.origin !== localOrigin) return send(res, 403, { error: 'Origine non autorisée.' });
   const url = new URL(req.url, `http://${req.headers.host || 'localhost'}`);
   const pathname = decodeURIComponent(url.pathname);
   if (pathname.startsWith('/api/')) {
     if (req.method === 'GET' && pathname === '/api/health') return send(res, 200, { ok: true, app: 'parfum-projets' });
+    if (req.method === 'GET' && pathname === '/api/auth-state') {
+      return send(res, 200, { configured: await databaseExists(), authenticated: Boolean(activeSessionFromRequest(req)) });
+    }
+    if (req.method === 'POST' && pathname === '/api/unlock') {
+      const now = Date.now();
+      unlockAttempts = unlockAttempts.filter(at => now - at < 60000);
+      if (unlockAttempts.length >= 5) return send(res, 429, { error: 'Trop de tentatives. Réessayez dans une minute.' });
+      const { password } = await bodyOf(req);
+      if (typeof password !== 'string' || password.length < 12 || password.length > 256) {
+        return send(res, 400, { error: 'Le mot de passe doit contenir entre 12 et 256 caractères.' });
+      }
+      try {
+        const verifiedDatabase = await openLocalDatabase(password);
+        if (pool) await verifiedDatabase.end();
+        else pool = verifiedDatabase;
+        unlockAttempts = [];
+        const now = Date.now();
+        for (const [session, expiresAt] of activeSessions) {
+          if (expiresAt <= now) activeSessions.delete(session);
+        }
+        const sessionId = randomBytes(32).toString('base64url');
+        activeSessions.set(sessionId, now + sessionLifetimeMs);
+        res.setHeader('Set-Cookie', `parfum_session=${sessionId}; HttpOnly; SameSite=Strict; Path=/; Max-Age=43200`);
+        return send(res, 200, { ok: true });
+      } catch (error) {
+        unlockAttempts.push(now);
+        console.error('Échec du déverrouillage de la base locale:', error.message);
+        return send(res, 401, { error: 'Mot de passe incorrect ou base locale illisible.' });
+      }
+    }
+    if (pathname !== '/api/shutdown') {
+      if (!activeSessionFromRequest(req)) return send(res, 401, { error: 'Déverrouillez la base locale pour continuer.' });
+    }
+    if (!pool && pathname !== '/api/shutdown') return send(res, 423, { error: 'Déverrouillez la base locale pour continuer.' });
     if (req.method === 'POST' && pathname === '/api/shutdown') {
       const expectedToken = process.env.PARFUM_SHUTDOWN_TOKEN || '';
       const suppliedToken = String(req.headers['x-parfum-shutdown'] || '');
@@ -156,6 +300,31 @@ async function route(req, res) {
              WHEN p.deadline <= CURRENT_DATE + 7 AND p.status='in_progress' THEN 1 ELSE 2 END,
         p.deadline NULLS LAST, p.updated_at DESC`);
       return send(res, 200, result.rows);
+    }
+    if (req.method === 'GET' && pathname === '/api/events') {
+      const result = await pool.query('SELECT * FROM calendar_events ORDER BY starts_at');
+      return send(res, 200, result.rows);
+    }
+    if (req.method === 'POST' && pathname === '/api/events') return writeCalendarEvent(req, res);
+    const eventMatch = pathname.match(/^\/api\/events\/([0-9a-f-]+)$/i);
+    if (eventMatch && req.method === 'PUT') return writeCalendarEvent(req, res, eventMatch[1]);
+    if (eventMatch && req.method === 'DELETE') {
+      const result = await pool.query('DELETE FROM calendar_events WHERE id=$1 RETURNING id', [eventMatch[1]]);
+      return send(res, result.rowCount ? 200 : 404, result.rowCount ? { ok: true } : { error: 'Rendez-vous introuvable.' });
+    }
+    if (req.method === 'GET' && pathname === '/api/perfumes') {
+      const query = cleanString(url.searchParams.get('q') || '', 240).toLocaleLowerCase('fr-FR');
+      const result = await pool.query(`SELECT * FROM perfumes
+        WHERE $1='' OR instr(lower(name || ' ' || brand || ' ' || top_notes || ' ' || heart_notes || ' ' || base_notes || ' ' || accords), $1) > 0
+        ORDER BY lower(name), lower(brand)`, [query]);
+      return send(res, 200, result.rows);
+    }
+    if (req.method === 'POST' && pathname === '/api/perfumes') return writePerfume(req, res);
+    const perfumeMatch = pathname.match(/^\/api\/perfumes\/([0-9a-f-]+)$/i);
+    if (perfumeMatch && req.method === 'PUT') return writePerfume(req, res, perfumeMatch[1]);
+    if (perfumeMatch && req.method === 'DELETE') {
+      const result = await pool.query('DELETE FROM perfumes WHERE id=$1 RETURNING id', [perfumeMatch[1]]);
+      return send(res, result.rowCount ? 200 : 404, result.rowCount ? { ok: true } : { error: 'Parfum introuvable.' });
     }
     if (req.method === 'POST' && pathname === '/api/projects') return writeProject(req, res);
     const advanceMatch = pathname.match(/^\/api\/projects\/([0-9a-f-]+)\/advance$/i);
@@ -302,7 +471,6 @@ async function shutdown(exitCode = 0) {
   shutdownPromise = (async () => {
     if (server.listening) await new Promise(resolve => server.close(() => resolve()));
     if (pool) await pool.end().catch(() => {});
-    if (localDatabase) await localDatabase.stop().catch(() => {});
     process.off('SIGINT', handleSignal);
     process.off('SIGTERM', handleSignal);
     process.off('SIGHUP', handleSignal);
@@ -312,8 +480,6 @@ async function shutdown(exitCode = 0) {
 
 async function start() {
   try {
-    localDatabase = await startLocalDatabase();
-    pool = localDatabase.pool;
     server.listen(port, '127.0.0.1', () => {
       console.log(`Parfum projets est prêt : http://127.0.0.1:${port}`);
       openBrowser();
@@ -321,7 +487,7 @@ async function start() {
   } catch (error) {
     console.error('Le démarrage de Parfum projets a échoué.');
     console.error(error.message);
-    console.error('Fermez cette fenêtre, vérifiez la connexion Internet au premier lancement, puis réessayez.');
+    console.error('Fermez cette fenêtre puis réessayez.');
     await shutdown(1);
   }
 }

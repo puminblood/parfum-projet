@@ -75,16 +75,14 @@ internal static class ParfumLauncher
         string fingerprint = PackageFingerprint(packageFile, lockFile);
         string modulesRoot = Path.Combine(appRoot, "node_modules");
         string marker = Path.Combine(modulesRoot, ".parfum-install-ok");
-        string binaryPackage = Path.Combine(modulesRoot, "@embedded-postgres", "windows-x64");
+        string encryptedSqlitePackage = Path.Combine(modulesRoot, "better-sqlite3-multiple-ciphers");
+        string sqlitePrebuild = Path.Combine(encryptedSqlitePackage, "prebuilds", "win32-x64.node");
         bool installCurrent = false;
         try { installCurrent = File.ReadAllText(marker).Trim() == fingerprint; } catch { }
-        if (!installCurrent || !Directory.Exists(Path.Combine(modulesRoot, "pg")) ||
-            !Directory.Exists(Path.Combine(modulesRoot, "embedded-postgres")) || !Directory.Exists(binaryPackage))
+        if (!installCurrent || !Directory.Exists(encryptedSqlitePackage) || !File.Exists(sqlitePrebuild))
         {
             WriteLog("Installation des composants de l’application.");
             RunNpm(nodeExe, npmCli, appRoot, logsRoot, new string[] { "install", "--omit=dev", "--include=optional", "--no-audit", "--no-fund" });
-            RunNpm(nodeExe, npmCli, appRoot, logsRoot, new string[] { "install", "--no-save", "--package-lock=false", "--no-audit", "--no-fund", "@embedded-postgres/windows-x64@17.12.0-beta.19" });
-            RunNpm(nodeExe, npmCli, appRoot, logsRoot, new string[] { "rebuild", "--no-audit", "--no-fund", "@embedded-postgres/windows-x64" });
             Directory.CreateDirectory(modulesRoot);
             File.WriteAllText(marker, fingerprint, Encoding.ASCII);
         }

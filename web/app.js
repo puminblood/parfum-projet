@@ -16,7 +16,7 @@ const roleDom = { commercial: 'commercial', assistant_commercial: 'assistant-com
 const statusNames = { in_progress: 'En cours', finished: 'Terminé' };
 const decisionNames = { pending: 'En attente', won: 'Gagné', lost: 'Perdu' };
 const state = {
-  projects: [], people: [], references: [], selectedPeople: { commercial: [], assistant_commercial: [], parfumeur: [] },
+  projects: [], people: [], references: [], events: [], perfumes: [], selectedPeople: { commercial: [], assistant_commercial: [], parfumeur: [] },
   selectedUnclassified: [], selectedReferences: [], quickFilter: null, page: 'overview', calendarOffset: 0, activeProject: null
 };
 
@@ -29,11 +29,65 @@ const dateDistance = value => { const due = dateLocal(value); if (!due) return n
 const moneyLabel = amount => amount == null || amount === '' ? 'Non renseigné' : new Intl.NumberFormat('fr-FR', { style: 'currency', currency: 'EUR' }).format(Number(amount));
 
 async function api(path, options = {}) {
-  const response = await fetch(`/api${path}`, { headers: { 'Content-Type': 'application/json' }, ...options });
+  const response = await fetch(`/api${path}`, {
+    ...options,
+    headers: {
+      'Content-Type': 'application/json',
+      ...options.headers
+    }
+  });
   const payload = await response.json().catch(() => ({}));
   if (!response.ok) throw new Error(payload.error || 'La requête n’a pas abouti.');
   return payload;
 }
+
+async function showUnlockScreen(configured) {
+  const description = $('#unlock-description');
+  const confirmLabel = $('#unlock-confirm-label');
+  const confirmInput = $('#unlock-confirm');
+  const submit = $('#unlock-submit');
+  if (configured) {
+    description.textContent = 'Saisissez le mot de passe de votre base locale.';
+    $('#unlock-title').textContent = 'Déverrouiller Parfum';
+    submit.innerHTML = 'Déverrouiller <span>→</span>';
+    $('#unlock-password').autocomplete = 'off';
+  } else {
+    description.textContent = 'Créez un mot de passe pour chiffrer votre base locale. Choisissez-en un que vous pourrez conserver en lieu sûr.';
+    $('#unlock-title').textContent = 'Créer votre mot de passe';
+    submit.innerHTML = 'Créer la base chiffrée <span>→</span>';
+    confirmLabel.classList.remove('hidden');
+    confirmInput.classList.remove('hidden');
+    confirmInput.required = true;
+    $('#unlock-password').autocomplete = 'off';
+  }
+  $('#unlock-screen').classList.remove('hidden');
+  $('#unlock-password').focus();
+}
+
+$('#unlock-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const password = $('#unlock-password').value;
+  const confirm = $('#unlock-confirm').value;
+  const error = $('#unlock-error');
+  const submit = $('#unlock-submit');
+  error.textContent = '';
+  if (!$('#unlock-confirm').classList.contains('hidden') && password !== confirm) {
+    error.textContent = 'Les deux mots de passe ne correspondent pas.';
+    return;
+  }
+  submit.disabled = true;
+  try {
+    await api('/unlock', { method: 'POST', body: JSON.stringify({ password }) });
+    $('#unlock-screen').classList.add('hidden');
+    $('#unlock-password').value = '';
+    $('#unlock-confirm').value = '';
+    await refresh();
+  } catch (reason) {
+    error.textContent = reason.message;
+  } finally {
+    submit.disabled = false;
+  }
+});
 
 function notify(message) {
   const toast = $('#toast'); toast.textContent = message; toast.classList.add('visible');
@@ -99,6 +153,44 @@ function renderCard(project) {
   </article>`;
 }
 
+function renderPerfumes() {
+  const query = $('#perfume-search').value.trim().toLocaleLowerCase('fr-FR');
+  const asList = value => Array.isArray(value) ? value : typeof value === 'string' ? (() => { try { return JSON.parse(value); } catch { return value.split(/[\n,;]/).filter(Boolean); } })() : [];
+  const items = state.perfumes.filter(perfume => [perfume.name, perfume.brand, ...asList(perfume.top_notes), ...asList(perfume.heart_notes), ...asList(perfume.base_notes), ...asList(perfume.accords)].join(' ').toLocaleLowerCase('fr-FR').includes(query));
+  $('#perfume-result-count').textContent = `${items.length} parfum${items.length === 1 ? '' : 's'}`;
+  $('#perfume-grid').innerHTML = items.map(perfume => {
+    const section = (label, values) => values?.length ? `<div class="perfume-line"><strong>${label}</strong><span>${values.map(esc).join(' · ')}</span></div>` : '';
+    return `<article class="project-card perfume-card"><div class="card-top"><div><h3 class="project-title">${esc(perfume.name)}</h3><div class="project-client">${esc(perfume.brand || 'Marque non précisée')}</div></div><div><button class="card-menu" type="button" data-edit-perfume="${esc(perfume.id)}" aria-label="Modifier ${esc(perfume.name)}">···</button><button class="card-menu" type="button" data-delete-perfume="${esc(perfume.id)}" aria-label="Supprimer ${esc(perfume.name)}">×</button></div></div>${section('Tête', perfume.top_notes)}${section('Cœur', perfume.heart_notes)}${section('Fond', perfume.base_notes)}${section('Accords', perfume.accords)}</article>`;
+  }).join('');
+  $('#perfume-empty').classList.toggle('hidden', items.length !== 0);
+}
+
+function showEventModal(eventItem = null, date = dateISO(new Date())) {
+  $('#event-form').reset(); $('#event-id').value = eventItem?.id || '';
+  $('#event-modal-title').textContent = eventItem ? 'Modifier le rendez-vous' : 'Nouveau rendez-vous';
+  $('#event-title').value = eventItem?.title || '';
+  $('#event-date').value = String(eventItem?.starts_at || date).slice(0, 10);
+  $('#event-start').value = eventItem ? String(eventItem.starts_at).slice(11, 16) : '09:00';
+  $('#event-end').value = eventItem ? String(eventItem.ends_at).slice(11, 16) : '10:00';
+  $('#event-all-day').value = eventItem?.all_day ? 'true' : 'false';
+  $('#event-start').disabled = Boolean(eventItem?.all_day); $('#event-end').disabled = Boolean(eventItem?.all_day);
+  $('#event-location').value = eventItem?.location || ''; $('#event-details').value = eventItem?.details || '';
+  $('#event-delete').classList.toggle('hidden', !eventItem);
+  $('#event-modal').showModal();
+}
+
+function showPerfumeModal(perfume = null) {
+  if (!perfume) $('#perfume-search').value = '';
+  $('#perfume-form').reset(); $('#perfume-id').value = perfume?.id || '';
+  $('#perfume-modal-title').textContent = perfume ? 'Modifier le parfum' : 'Ajouter un parfum';
+  $('#perfume-name').value = perfume?.name || ''; $('#perfume-brand').value = perfume?.brand || '';
+  $('#perfume-top').value = (perfume?.top_notes || []).join(', '); $('#perfume-heart').value = (perfume?.heart_notes || []).join(', ');
+  $('#perfume-base').value = (perfume?.base_notes || []).join(', '); $('#perfume-accords').value = (perfume?.accords || []).join(', ');
+  $('#perfume-modal').showModal();
+}
+
+function parseList(value) { return value.split(/[\n,;]/).map(item => item.trim()).filter(Boolean); }
+
 function renderProjectGrid() {
   const projects = visibleProjects();
   $('#result-count').textContent = `${projects.length} projet${projects.length > 1 ? 's' : ''}`;
@@ -131,8 +223,9 @@ function renderCalendar() {
     const iso = dateISO(day);
     const projects = state.projects.filter(project => project.status === 'in_progress' && project.deadline && String(project.deadline).slice(0, 10) === iso);
     const weekday = new Intl.DateTimeFormat('fr-FR', { weekday: 'short' }).format(day).replace('.', '');
-    const entries = projects.map(project => `<button class="calendar-project" type="button" data-open-project="${esc(project.id)}"><strong>${esc(project.title)}</strong><small>${esc(project.client || stageNames[project.stage] || 'Projet')}</small></button>`).join('');
-    return `<section class="calendar-day ${iso === today ? 'is-today' : ''} ${projects.length ? 'has-projects' : ''}"><header><span>${esc(weekday)}</span><strong>${day.getDate()}</strong></header><div class="calendar-day-projects">${entries || '<span class="calendar-no-project">—</span>'}</div></section>`;
+    const events = state.events.filter(event => String(event.starts_at).slice(0, 10) === iso);
+    const entries = projects.map(project => `<button class="calendar-project" type="button" data-open-project="${esc(project.id)}"><strong>${esc(project.title)}</strong><small>${esc(project.client || stageNames[project.stage] || 'Projet')}</small></button>`).join('') + events.map(event => `<button class="calendar-project calendar-event" type="button" data-edit-event="${esc(event.id)}"><strong>${event.all_day ? 'Toute la journée · ' : `${String(event.starts_at).slice(11, 16)} · `}${esc(event.title)}</strong><small>${esc(event.location || event.details || 'Rendez-vous · cliquer pour modifier')}</small></button>`).join('');
+    return `<section class="calendar-day ${iso === today ? 'is-today' : ''} ${projects.length || events.length ? 'has-projects' : ''}"><header><span>${esc(weekday)}</span><strong>${day.getDate()}</strong><button class="calendar-add" type="button" data-add-event="${iso}" aria-label="Ajouter un rendez-vous le ${iso}">+</button></header><div class="calendar-day-projects">${entries || '<span class="calendar-no-project">—</span>'}</div></section>`;
   }).join('');
 }
 
@@ -143,20 +236,24 @@ function renderOverview() {
 function render() { renderStats(); renderProjectGrid(); renderOverview(); }
 
 async function refresh() {
-  const [projects, people, references] = await Promise.all([api('/projects'), api('/participants'), api('/references')]);
-  state.projects = projects; state.people = people; state.references = references;
+  const [projects, people, references, events, perfumes] = await Promise.all([api('/projects'), api('/participants'), api('/references'), api('/events'), api('/perfumes')]);
+  state.projects = projects; state.people = people; state.references = references; state.events = events; state.perfumes = perfumes;
   render();
+  renderPerfumes();
   if ($('#project-modal').open) { renderTokens(); Object.keys(roleDom).forEach(renderPeoplePicker); renderReferencePicker(); }
 }
 
 function showPage(page) {
   state.page = page; if (page === 'overview') state.quickFilter = null;
-  $('#overview-page').classList.toggle('hidden', page !== 'overview'); $('#projects-page').classList.toggle('hidden', page !== 'projects');
-  $('#page-title').innerHTML = `${page === 'overview' ? 'Vue d’ensemble' : 'Tous les projets'}<span class="title-period">.</span>`;
-  $('#page-subtitle').textContent = page === 'overview' ? 'Vos échéances et vos prochaines actions, au même endroit.' : 'Retrouvez, filtrez et ouvrez chaque fiche projet.';
-  $('#breadcrumb-page').textContent = page === 'overview' ? 'Vue d’ensemble' : 'Tous les projets';
+  $('#overview-page').classList.toggle('hidden', page !== 'overview'); $('#projects-page').classList.toggle('hidden', page !== 'projects'); $('#perfumes-page').classList.toggle('hidden', page !== 'perfumes');
+  $('#new-project').classList.toggle('hidden', page !== 'projects');
+  const title = page === 'overview' ? 'Vue d’ensemble' : page === 'perfumes' ? 'Ma parfumerie' : 'Tous les projets';
+  $('#page-title').innerHTML = `${title}<span class="title-period">.</span>`;
+  $('#page-subtitle').textContent = page === 'overview' ? 'Vos échéances et vos prochaines actions, au même endroit.' : page === 'perfumes' ? 'Consignez vos parfums et explorez leurs notes et accords.' : 'Retrouvez, filtrez et ouvrez chaque fiche projet.';
+  $('#breadcrumb-page').textContent = title;
   $$('.nav-item').forEach(item => item.classList.remove('active'));
   if (page === 'overview') $('#nav-overview').classList.add('active');
+  else if (page === 'perfumes') $('#nav-perfumes').classList.add('active');
   else if (!state.quickFilter) $('#nav-all').classList.add('active'); else $(`[data-quick-filter="${state.quickFilter}"]`)?.classList.add('active');
   render();
 }
@@ -344,18 +441,39 @@ async function deleteLibraryItem(kind, id, label, count, role = null) {
   } catch (error) { notify(error.message); }
 }
 
-function showPage(page) {
-  state.quickFilter = page === 'overview' ? null : state.quickFilter; state.page = page;
-  $('#overview-page').classList.toggle('hidden', page !== 'overview'); $('#projects-page').classList.toggle('hidden', page !== 'projects');
-  $('#page-title').innerHTML = `${page === 'overview' ? 'Vue d’ensemble' : 'Tous les projets'}<span class="title-period">.</span>`;
-  $('#page-subtitle').textContent = page === 'overview' ? 'Vos échéances et vos prochaines actions, au même endroit.' : 'Retrouvez, filtrez et ouvrez chaque fiche projet.';
-  $('#breadcrumb-page').textContent = page === 'overview' ? 'Vue d’ensemble' : 'Tous les projets';
-  $$('.nav-item').forEach(item => item.classList.remove('active'));
-  if (page === 'overview') $('#nav-overview').classList.add('active'); else if (!state.quickFilter) $('#nav-all').classList.add('active'); else $(`[data-quick-filter="${state.quickFilter}"]`)?.classList.add('active');
-  render();
-}
-
 $('#project-form').addEventListener('submit', saveProject);
+$('#new-event').addEventListener('click', () => showEventModal());
+$('#new-perfume').addEventListener('click', () => showPerfumeModal());
+$('#empty-perfume-create').addEventListener('click', () => showPerfumeModal());
+$('#nav-perfumes').addEventListener('click', () => showPage('perfumes'));
+$('#perfume-search').addEventListener('input', renderPerfumes);
+$('#event-all-day').addEventListener('change', () => { const disabled = $('#event-all-day').value === 'true'; $('#event-start').disabled = disabled; $('#event-end').disabled = disabled; });
+$('#event-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const id = $('#event-id').value;
+  const payload = { title: $('#event-title').value, date: $('#event-date').value, start_time: $('#event-start').value, end_time: $('#event-end').value, all_day: $('#event-all-day').value === 'true', location: $('#event-location').value, details: $('#event-details').value };
+  try { await api(id ? `/events/${id}` : '/events', { method: id ? 'PUT' : 'POST', body: JSON.stringify(payload) }); $('#event-modal').close(); await refresh(); notify('Rendez-vous enregistré.'); }
+  catch (error) { notify(error.message); }
+});
+$('#event-delete').addEventListener('click', async () => {
+  const id = $('#event-id').value;
+  if (!id || !confirm('Supprimer ce rendez-vous ?')) return;
+  try { await api(`/events/${id}`, { method: 'DELETE' }); $('#event-modal').close(); await refresh(); notify('Rendez-vous supprimé.'); }
+  catch (error) { notify(error.message); }
+});
+$('#perfume-form').addEventListener('submit', async event => {
+  event.preventDefault();
+  const id = $('#perfume-id').value;
+  const payload = { name: $('#perfume-name').value, brand: $('#perfume-brand').value, top_notes: parseList($('#perfume-top').value), heart_notes: parseList($('#perfume-heart').value), base_notes: parseList($('#perfume-base').value), accords: parseList($('#perfume-accords').value) };
+  try {
+    const saved = await api(id ? `/perfumes/${id}` : '/perfumes', { method: id ? 'PUT' : 'POST', body: JSON.stringify(payload) });
+    $('#perfume-modal').close(); $('#perfume-search').value = '';
+    state.perfumes = id ? state.perfumes.map(item => item.id === id ? saved : item) : [saved, ...state.perfumes];
+    renderPerfumes(); notify('Parfum enregistré et affiché.');
+    await refresh();
+  }
+  catch (error) { notify(error.message); }
+});
 $('#detail-content').addEventListener('submit', saveNote);
 $('#detail-content').addEventListener('click', event => {
   const advance = event.target.closest('[data-advance]'); if (advance) advanceProject(state.activeProject, advance.dataset.advance);
@@ -371,7 +489,7 @@ $('#detail-content').addEventListener('keydown', event => { if (event.target.id 
 $('#new-project').addEventListener('click', () => showProjectModal()); $('#empty-create').addEventListener('click', () => showProjectModal());
 $('#nav-overview').addEventListener('click', () => showPage('overview'));
 $('#nav-all').addEventListener('click', () => { $('#search').value = ''; $('#status-filter').value = 'all'; $('#decision-filter').value = 'all'; state.quickFilter = null; showPage('projects'); });
-$('#go-all').addEventListener('click', () => { $('#search').value = ''; $('#status-filter').value = 'all'; $('#decision-filter').value = 'all'; state.quickFilter = null; showPage('projects'); });
+$('#go-all')?.addEventListener('click', () => { $('#search').value = ''; $('#status-filter').value = 'all'; $('#decision-filter').value = 'all'; state.quickFilter = null; showPage('projects'); });
 $$('[data-quick-filter]').forEach(button => button.addEventListener('click', () => {
   const filter = button.dataset.quickFilter; state.quickFilter = filter; $('#status-filter').value = filter === 'in_progress' || filter === 'finished' ? filter : 'all'; $('#decision-filter').value = filter === 'won' ? 'won' : 'all'; showPage('projects');
 }));
@@ -392,7 +510,6 @@ $('#references-input').addEventListener('focus', openReferencePicker); $('#refer
 $('#references-input').addEventListener('keydown', event => { if (event.key === 'Enter') { event.preventDefault(); addReference(); } if (event.key === 'Escape') closePickers(); });
 
 document.addEventListener('click', async event => {
-  const close = event.target.closest('[data-close]'); if (close) { document.getElementById(close.dataset.close).close(); return; }
   const removePerson = event.target.closest('[data-remove-person]');
   if (removePerson) { state.selectedPeople[removePerson.dataset.removePerson].splice(Number(removePerson.dataset.index), 1); renderTokens(); renderPeoplePicker(removePerson.dataset.removePerson); return; }
   const removeToken = event.target.closest('[data-remove-token]');
@@ -414,6 +531,13 @@ document.addEventListener('click', async event => {
   const del = event.target.closest('[data-delete]'); if (del) { await deleteProject(del.dataset.delete); return; }
   const note = event.target.closest('[data-open-notes]'); if (note) { event.stopPropagation(); await openDetail(note.dataset.openNotes); return; }
   const projectLink = event.target.closest('[data-open-project]'); if (projectLink) { await openDetail(projectLink.dataset.openProject); return; }
+  const addEvent = event.target.closest('[data-add-event]'); if (addEvent) { showEventModal(null, addEvent.dataset.addEvent); return; }
+  const editEvent = event.target.closest('[data-edit-event]'); if (editEvent) { showEventModal(state.events.find(item => item.id === editEvent.dataset.editEvent)); return; }
+  const editPerfume = event.target.closest('[data-edit-perfume]'); if (editPerfume) { showPerfumeModal(state.perfumes.find(item => item.id === editPerfume.dataset.editPerfume)); return; }
+  const deletePerfume = event.target.closest('[data-delete-perfume]'); if (deletePerfume) {
+    if (confirm('Supprimer ce parfum de votre bibliothèque ?')) { try { await api(`/perfumes/${deletePerfume.dataset.deletePerfume}`, { method: 'DELETE' }); await refresh(); notify('Parfum supprimé.'); } catch (error) { notify(error.message); } }
+    return;
+  }
   const card = event.target.closest('[data-project]'); if (card) await openDetail(card.dataset.project);
 });
 
@@ -423,10 +547,23 @@ document.addEventListener('keydown', event => {
 });
 $('#project-modal').addEventListener('click', event => { if (event.target === $('#project-modal')) $('#project-modal').close(); });
 $('#detail-modal').addEventListener('click', event => { if (event.target === $('#detail-modal')) $('#detail-modal').close(); });
+['event-modal', 'perfume-modal'].forEach(id => document.getElementById(id).addEventListener('click', event => { if (event.target === document.getElementById(id)) document.getElementById(id).close(); }));
+$$('[data-close="project-modal"], [data-close="event-modal"], [data-close="perfume-modal"]').forEach(button => button.addEventListener('click', event => {
+  event.preventDefault(); event.stopPropagation(); document.getElementById(button.dataset.close).close();
+}));
 
 setToday();
-refresh().catch(error => {
-  $('#project-grid').innerHTML = ''; $('#empty-state').classList.remove('hidden'); $('.empty-state h3').textContent = 'Impossible de charger vos projets';
-  $('.empty-state p').textContent = 'Fermez puis relancez l’application. Si le problème persiste, demandez de l’aide à votre référent informatique.'; $('#empty-create').classList.add('hidden');
-  $('#week-calendar').innerHTML = '<div class="overview-empty">Impossible de charger les projets. Fermez puis relancez l’application.</div>'; console.error(error);
+async function initializeApp() {
+  const { configured, authenticated } = await api('/auth-state');
+  if (authenticated) {
+    $('#unlock-screen').classList.add('hidden');
+    await refresh();
+  } else {
+    await showUnlockScreen(configured);
+  }
+}
+
+initializeApp().catch(error => {
+  $('#unlock-screen').classList.remove('hidden');
+  $('#unlock-error').textContent = error.message || 'Impossible de vérifier la base locale.';
 });
